@@ -52,6 +52,14 @@ class CommanderExposureTest(unittest.TestCase):
         self.assertEqual(float(np.abs(rewards_of(g, args())).sum()), 0.0)
         self.assertNotEqual(float(np.abs(rewards_of(g, args(acu_all_maps=True))).sum()), 0.0)
 
+    def test_a_minimum_map_size_reaches_10_km_maps_only(self):
+        minute = ACU_SPEED * 60.0
+        ten = game([10, 10 + 3 * minute], [1, 1], size=512.0, mp="SCMP_019")
+        five = game([10, 10 + 3 * minute], [1, 1], size=256.0, mp="SCMP_012")
+        self.assertEqual(float(np.abs(rewards_of(ten, args())).sum()), 0.0)            # default: above 10 km only
+        self.assertNotEqual(float(np.abs(rewards_of(ten, args(acu_min_km=10))).sum()), 0.0)
+        self.assertEqual(float(np.abs(rewards_of(five, args(acu_min_km=10))).sum()), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

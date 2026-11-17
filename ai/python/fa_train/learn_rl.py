@@ -167,7 +167,8 @@ def reward_spec(a) -> str:
     return (f"econ={a.econ_source};kills={a.econ_coef:g};reclaim={a.reclaim_coef:g};intel={a.intel_coef:g};"
             f"map={a.map_coef:g};waste={a.waste_coef:g};shaping={a.shaping:g}"
             + (f";stall={a.stall_coef:g};capacity=actual" if a.stall_coef else "")
-            + (f";acu={a.acu_coef:g}/{a.acu_grace:g}/{a.acu_span:g}{'' if a.acu_all_maps else '/large'}"
+            + (f";acu={a.acu_coef:g}/{a.acu_grace:g}/{a.acu_span:g}"
+               f"{'' if a.acu_all_maps else f'/{a.acu_min_km}km+' if getattr(a, 'acu_min_km', None) else '/large'}"
                if a.acu_coef else "")
             + (f";timeout={a.timeout_scale:g}/{a.timeout_cost:g}" if getattr(a, "timeout_scale", None) is not None
                else "")
@@ -231,7 +232,8 @@ def rewards_of(g: dict, a) -> np.ndarray:
         shaped = shaped - a.waste_coef * np.asarray(g["waste"], np.float32)[:n] / 1000.0
     if a.stall_coef and "energy_stall" in g:          # games encoded since 2026-10-12
         shaped = shaped - a.stall_coef * np.asarray(g["energy_stall"], np.float32)[:n] / 1000.0
-    if a.acu_coef and (a.acu_all_maps or map_km(g) > LARGE_KM):
+    acu_min_km = getattr(a, "acu_min_km", None)
+    if a.acu_coef and (a.acu_all_maps or (map_km(g) >= acu_min_km if acu_min_km else map_km(g) > LARGE_KM)):
         # the commander's exposure as a potential: walking out costs, walking back gives it back, dying out there
         # keeps the cost (the last decision is its own next state), staying out bleeds (1 - gamma) a decision
         phi = phi_commander(g, n, a.acu_grace, a.acu_span)
@@ -369,6 +371,7 @@ def chunk_batch(games: Games, row: list, length: int, device, values=None, adv=N
     u_ = []
     k_ = []
     supw = []
+    bigmap = []
     prox_rows, ref_rows = [], []
     from fa_env.tools import GRID
     loc_rows = []
@@ -398,6 +401,7 @@ def chunk_batch(games: Games, row: list, length: int, device, values=None, adv=N
                 old_lp.append(0.0)
                 sup.append(False)
                 supw.append(0.0)
+                bigmap.append(0.0)
                 v_old.append(0.0), a_.append(0.0), r_.append(0.0), u_.append(0.0), k_.append(0.0)
                 loc_rows.append(None)
                 continue
@@ -420,6 +424,7 @@ def chunk_batch(games: Games, row: list, length: int, device, values=None, adv=N
             # commands as the labels (tools_eval --labels-share leaves some games unlabelled)
             sup.append(bool(g[label_prefix + "unit_supervise"][step]) and getattr(games, "teacher", {}).get(gi, True))
             supw.append(games.distill_weight.get(gi, 1.0) if hasattr(games, "distill_weight") else 1.0)
+            bigmap.append(1.0 if gi in getattr(games, "commander_free", ()) else 0.0)
             if values is not None:
                 v_old.append(float(values[gi][step]))
                 a_.append(float(adv[gi][step]))
@@ -456,7 +461,7 @@ def chunk_batch(games: Games, row: list, length: int, device, values=None, adv=N
                 m[s * length:s * length + n] = aux[gi][1][start:start + n]
         extra = dict(aux_y=f(y), aux_m=f(m))
     return dict(b=b, act=act, lab=lab, valid=f(valid), starts=f(starts, torch.bool), old_ulp=f(ulp), **extra,
-                old_lp=f(old_lp), sup=f(sup), supw=f(supw), v_old=f(v_old), adv=f(a_), ret=f(r_), adv_up=f(u_),
+                old_lp=f(old_lp), sup=f(sup), supw=f(supw), bigmap=f(bigmap), v_old=f(v_old), adv=f(a_), ret=f(r_), adv_up=f(u_),
                 loc=f(np.stack([x if x is not None else np.zeros(GRID * GRID, np.float32) for x in loc_rows])),
                 loc_has=f([x is not None for x in loc_rows]), kl0=f(k_), prox_ulp=f(rows(prox_rows)),
                 ref_ulp=f(rows(ref_rows)))
@@ -527,6 +532,14 @@ def main():
     ap.add_argument("--acu-grace", type=float, default=1.0, help="minutes of walk home that cost nothing (its base)")
     ap.add_argument("--acu-span", type=float, default=4.0, help="minutes beyond the grace to full exposure")
     ap.add_argument("--acu-all-maps", action="store_true")
+    ap.add_argument("--no-commander-labels-km", type=int, default=None,
+                    help="no teacher lesson for our commander in games on maps of this size and up (2026-11-15: "
+                         "M28's labels push it past halfway on 10 km maps)")
+    ap.add_argument("--acu-min-km", type=int, default=None,
+                    help="--acu-coef on maps of this size and up (default: larger than 10 km). 2026-11-12: on 10 km "
+                         "maps against M28 x0.55, 8 of 10 losses had more army than the enemy when the commander died, "
+                         "7 of them in the middle of the map or at the enemy with few of its own units near it; on 5 km "
+                         "it dies at home, out-produced, and wins by walking into the enemy base (left alone)")
     ap.add_argument("--distill-large-min", type=float, default=0.0,
                     help="the large maps' imitation weight is at least this. Off: at 0.4 (rl_090-092, 2026-10-13) the "
                          "pull toward M28 on the large maps took the small maps with it -- M28 x0.6 won 61 %% (rl_089), "
@@ -706,6 +719,11 @@ def main():
     # maps are won (0.05 on 2026-10-13, so x4 was 0.2), while the large maps are still lost and M28 plays them better
     large = max(a.distill_large, a.distill_large_min / max(a.distill, 1e-6)) if a.distill > 0 else a.distill_large
     games.distill_weight = {i: large for i in usable if map_km(games.games[i]) > LARGE_KM}
+    free_km = getattr(a, "no_commander_labels_km", None)
+    games.commander_free = {i for i in usable if free_km and map_km(games.games[i]) >= free_km}
+    if free_km:
+        print(f"imitation: no commander lessons in {len(games.commander_free)} games on maps of {free_km} km and up",
+              flush=True)
     if large != 1.0:
         print(f"imitation: {len(games.distill_weight)} games on maps above {LARGE_KM} km, M28's labels x{large:g} "
               f"({a.distill * large:.3f})", flush=True)
@@ -1146,6 +1164,22 @@ def builder_distillation_labels(labels: dict, batch: dict, weight: float = 1.0) 
     return dict(labels, uweight=weights)
 
 
+def commander_free_labels(labels: dict, batch: dict, bigmap) -> dict:
+    """No teacher lesson for our commander in the games `bigmap` marks (per decision row, 1: dropped).
+
+    2026-11-15: on 10 km maps M28's labels send our commander past halfway in 55 % of its commander orders after
+    minute 10 (ours 75 %), and about half of our losses there are a commander killed out while ahead: imitation
+    teaches the small maps' commander push on maps where it costs the game. The commander's whole lesson goes
+    (moves and END alike: dropping only the moves would teach it to stand still instead)."""
+    if bigmap is None or not bool((bigmap > 0).any()):
+        return labels
+    commander = batch["mask_subject"][:, VERBS.index("commander_move")] & batch["token_mask"]
+    weights = torch.where(commander & (bigmap[:, None] > 0), 0.0, 1.0)
+    if "uweight" in labels:
+        weights = weights * labels["uweight"]
+    return dict(labels, uweight=weights)
+
+
 def idle_factory_distillation_labels(labels: dict, batch: dict, weight: float = 1.0) -> dict:
     """Opt-in action-rate ablation: weaken idle-factory END advice, not execution.
 
@@ -1556,6 +1590,7 @@ def ppo_group(net: ToolsNet, c: dict, group, state, new_h, new_c, n_streams: int
                                               torch.full_like(lab["uverb"], -1), lab["uverb"]))
         lab = builder_distillation_labels(lab, b, getattr(a, "distill_builder_weight", 1.0))
         lab = idle_factory_distillation_labels(lab, b, getattr(a, "distill_idle_factory_end_weight", 1.0))
+        lab = commander_free_labels(lab, b, sub.get("bigmap"))
         if getattr(a, "separate_decoder", False):
             lp, ent, _ = net.score(h, m, z, b, act, temperature=a.temperature)
             _, _, bc = net.score(h, m, z, b, lab, smoothing=0.05)

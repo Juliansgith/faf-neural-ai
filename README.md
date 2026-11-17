@@ -7,25 +7,30 @@ It learned first by watching [M28AI](https://github.com/maudlin27/M28AI) play (M
 its decisions become labels), then improved by playing tens of thousands of games against scripted AIs, M28 at
 different strengths, and past versions of itself.
 
-**Where it stands** (11 November 2026; 1v1, 5–10 km maps; win rates):
+**Where it stands** (17 November 2026; 1v1 win rates):
 
-| Opponent | `rl_089` (October, in `models/`) | `rl_005` of the third run (now) |
-| --- | --- | --- |
-| FAF's scripted AIs (adaptive, rush, tech) | ~89 % | 90 % (375 games) |
-| M28 at 0.55 cheat multiplier | ~75 % | not measured |
-| M28 at 0.6 | ~50 % | not measured |
-| M28 at 0.75 | ~20 % | 47 % ±4 (739 games) |
-| M28 at 0.9 | not measured | 14 % ±4 (245 games) |
-| Full M28 | ~1 % | not measured |
+| Opponent | `rl_089` (October, in `models/`) | `rl_005` of the third run (11 Nov) | `rl_018` of the third run (now) |
+| --- | --- | --- | --- |
+| FAF's scripted AIs (adaptive, rush, tech), 5 km maps | ~89 % | 90 % (375 games) | 96 % ±3 (191 games) |
+| FAF's scripted AIs, 10 km maps | not measured | not measured | 57 % ±4 (524 games) |
+| M28 at 0.55 cheat multiplier | ~75 % | not measured | not measured |
+| M28 at 0.6 | ~50 % | not measured | 57 % ±3 on 10 km maps (933 games) |
+| M28 at 0.75–0.8 | ~20 % (0.75) | 47 % ±4 (0.75, 739 games) | 62 % ±3 (0.775–0.8, 947 games) |
+| M28 at 0.9–0.95 | not measured | 14 % ±4 (0.9, 245 games) | 14 % ±3 (0.925–0.95, 476 games) |
+| Full M28 | ~1 % | not measured | not measured |
 
-Each column was measured with that month's engine build and map pool, so the two are not a matched comparison.
+Each column was measured with that month's engine build and map pool, so they are not a matched comparison.
+`rl_018` is the run's current champion: every new network has to beat it on matched games before it replaces it.
 
-It has played about 145,000 recorded games. About 7,400 of them were M28's, for imitation; about 93,000 of its own
-went into RL training over 240 iterations. The server plays about 3,000 games a day.
+It had played about 145,000 recorded games by 11 November. About 7,400 of them were M28's, for imitation; about
+93,000 of its own went into RL training over 240 iterations. The third run alone has played about 52,000 games
+since 7 November, all on one server, six lanes in parallel.
 
 Its limits: it wins with one plan, a T1 army that has to break the opponent by about minute 20, and its economy
-rarely tiers up. On 20 km maps it is still weak (last measured in October). `ai/server/rl3/README.md` describes
-the current run.
+rarely tiers up. On 10 km maps its commander walks too far forward and is often killed while the game is going
+its way; it learned that from M28, which pushes its commander forward on purpose, and the current run is working
+on it. On 20 km maps it is still weak (last measured in October). `ai/server/rl3/README.md` describes the
+current run.
 
 ## How it works
 

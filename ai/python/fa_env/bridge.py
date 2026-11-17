@@ -16,6 +16,8 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .maps import map_argument
+
 # FA_ENV_BIN_DIR: run games from another bin folder (a test build laid out like FAF's, next to the same
 # gamedata), e.g. a night run on a build that is not deployed to FAF's own folder
 DEFAULT_BIN_DIR = Path(os.environ.get("FA_ENV_BIN_DIR") or r"C:\ProgramData\FAForever\bin")
@@ -391,7 +393,7 @@ class GameProcess:
             "/log", game_path(self.log_path),
             "/windowed", str(config.window[0]), str(config.window[1]),
             "/prefs", self.prefs_name,
-            "/map", config.map,
+            "/map", map_argument(config.map),
             "/faction", str(config.faction),
             "/exitongameover",
             "/agentbridge", str(port),

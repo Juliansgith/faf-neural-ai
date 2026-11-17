@@ -19,6 +19,17 @@ class BigMapTest(unittest.TestCase):
         rows = schedule_rows(["rush"], 2, ["SCMP_012", "SCMP_004"], [1], [1], 40.0, 0)
         self.assertEqual({r["minutes"] for r in rows}, {40.0})
 
+    def test_a_vault_map_is_started_by_its_scenario_path(self):
+        from fa_env.maps import MAP_POOL, map_argument
+        self.assertEqual(map_argument("SCMP_012"), "SCMP_012")
+        self.assertEqual(map_argument("monaki.v0003"), "/maps/monaki.v0003/Monaki_scenario.lua")
+        self.assertEqual(map_argument("not in the pool"), "not in the pool")
+        for map_id, entry in MAP_POOL.items():
+            if "path" in entry:
+                self.assertTrue(entry["path"].startswith(f"/maps/{map_id}/") and entry["path"].endswith("_scenario.lua"))
+            self.assertIn(entry["km"], (5, 10, 20))
+            self.assertTrue(all(a != b for a, b in entry["slots"]))
+
 
 class VariedConditionsTest(unittest.TestCase):
     def test_rounds_vary_but_opponents_share_each_row(self):

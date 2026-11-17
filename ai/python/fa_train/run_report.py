@@ -122,6 +122,7 @@ def build(run: Path, home: Path, days: float) -> str:
 
     tiers = collections.OrderedDict()
     spread = collections.OrderedDict()                 # network -> {"5 km" | "10 km": [(extractors, income)]} at minute 10
+    orders = collections.OrderedDict()                 # network -> {"5 km" | "10 km": [builds, extractors, reclaims, minutes]}
     groups = collections.OrderedDict()                 # network -> {column: [wins, games]} (2026-11-11)
     try:
         from fa_env.maps import MAP_POOL
@@ -154,6 +155,14 @@ def build(run: Path, home: Path, days: float) -> str:
                     cell[0] += e.get("outcome") == "victory"
                     cell[1] += 1
                     if not ai.startswith("self@"):
+                        tel = e.get("command_telemetry") or {}
+                        if tel.get("verbs") and e.get("minutes"):
+                            km = MAP_POOL.get(map_id, {}).get("km", "?")
+                            o = orders.setdefault(name, {}).setdefault(f"{km} km", [0, 0, 0, 0.0])
+                            o[0] += tel["verbs"].get("build", 0)
+                            o[1] += sum(n for bp, n in (tel.get("builds") or {}).items() if bp[2:] == "b1103")
+                            o[2] += tel["verbs"].get("reclaim", 0)
+                            o[3] += float(e["minutes"])
                         for snap in e.get("economy_snapshots") or ():
                             if snap.get("minute") == 10:
                                 km = MAP_POOL.get(map_id, {}).get("km", "?")
@@ -189,6 +198,20 @@ def build(run: Path, home: Path, days: float) -> str:
                 v = t.get(c) or []
                 mex, income = sorted(x[0] for x in v), sorted(x[1] for x in v)
                 cells.append(f"{mex[len(v) // 2]} | {income[len(v) // 2]:.0f} | {len(v)}" if v else "- | - | 0")
+            lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    if orders:
+        sizes = sorted({c for t in orders.values() for c in t}, key=lambda c: (len(c), c))
+        lines += ["", "## Builders: orders per 10 minutes of game (no self-play)", "",
+                  "Up to rl_010 the reward paid reclaim about three times what it paid new production capacity in the "
+                  "first 10 minutes, and the engineers were told to reclaim seven times as often as to build. "
+                  "From rl_011 capacity pays three times as much (--capacity-scale 0.15).", "",
+                  "| network | " + " | ".join(f"{c}: builds | {c}: extractors | {c}: reclaims" for c in sizes) + " |",
+                  "|---|" + "---|---|---|" * len(sizes)]
+        for name, t in list(orders.items())[-10:]:
+            cells = []
+            for c in sizes:
+                o = t.get(c)
+                cells.append(" | ".join(f"{10 * x / o[3]:.1f}" for x in o[:3]) if o and o[3] else "- | - | -")
             lines.append(f"| {name} | " + " | ".join(cells) + " |")
     if tiers:
         lines += ["", "## Economy tier: mass income per extractor at the end of games of 15+ minutes against M28", "",

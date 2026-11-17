@@ -84,8 +84,10 @@ BUILD_QUEUE_CAP = 3                  # orders a builder at work may hold before 
 # which building a new one should touch for its adjacency bonus, best first (by role, see `role_of`)
 ANCHOR_PREFERENCE = {"mass_storage": ("mex",), "energy_storage": ("power", "hydro"),
                      "power": ("land_factory", "air_factory", "naval_factory", "point_defense", "aa_defense", "radar")}
-# the commander leash (ToolKit.set_commander_leash) applies on maps above 10 km only (1 km = 51.2 game units)
+# the commander leash (ToolKit.set_commander_leash) applies on maps of 10 km and more (1 km = 51.2 game units)
 LEASH_MIN_UNITS = 10 * 51.2
+LEASH_REACH = 25.0        # a target this far beyond the leash is still the commander's (its weapon's range)
+LEASH_TARGET_VERBS = frozenset({"overcharge", "repair", "assist"})
 
 
 def cats(bp: dict) -> set:
@@ -287,18 +289,59 @@ class ToolKit:
         self.deposits = [(float(d["x"]), float(d["z"]), d["type"]) for d in m.get("deposits", [])]
         self.role = {bp_id: role_of(bp) for bp_id, bp in blueprints.items()}
         self.leash: tuple | None = None          # (x, z, radius): set_commander_leash; None: off (the default)
+        self.danger: tuple | None = None         # set_commander_danger; None: off (the default)
+        self.danger_walks = 0                    # commander moves the danger check shortened (or cancelled)
+
+    def set_commander_danger(self, model, start, enemy_start, me, enemies) -> None:
+        """An option, off by default (2026-11-15): on maps of LEASH_MIN_UNITS and more a commander move away from
+        our start goes no further than the last of eight points on its way that `model`
+        (DangerModel, below) calls safe; moves towards home are never changed. 10 km maps:
+        about half of the losses were a commander killed out while our army was bigger, and neither the
+        exposure reward nor dropping M28's commander lessons changed where it went (75-78 % of its moves past
+        halfway after minute 10)."""
+        if model is not None and max(self.width, self.height) >= LEASH_MIN_UNITS:
+            self.danger = (model, (float(start[0]), float(start[1])), (float(enemy_start[0]), float(enemy_start[1])),
+                           me, frozenset(enemies), max(self.width, self.height) / 51.2)
+        else:
+            self.danger = None
+
+    def danger_walked(self, acu: dict | None, pos, view: dict | None) -> list:
+        """A commander destination the danger check allows (unchanged when it is off, the move does not go away
+        from home, or nothing is known). `view`: {"units": the observation's units, "minute": the game minute}."""
+        if self.danger is None or acu is None or not view or "x" not in acu:
+            return list(pos)
+        model, start, enemy_start, me, enemies, km = self.danger
+        hx, hz = float(acu["x"]), float(acu["z"])
+        if math.hypot(pos[0] - start[0], pos[1] - start[1]) <= math.hypot(hx - start[0], hz - start[1]):
+            return list(pos)
+        points = [(hx + (pos[0] - hx) * k / 8.0, hz + (pos[1] - hz) * k / 8.0) for k in range(1, 9)]
+        p = model.probability([danger_features(me, enemies, acu, view["units"], start, enemy_start, view["minute"], km, at=q)
+                               for q in points])
+        safe = (hx, hz)
+        for q, pk in zip(points, p):
+            if pk >= model.threshold:
+                break
+            safe = q
+        if safe != points[-1]:
+            self.danger_walks += 1
+            return [safe[0], safe[1]]
+        return list(pos)
 
     def set_commander_leash(self, start, enemy_start, fraction: float) -> None:
-        """An option, off by default: on maps above LEASH_MIN_UNITS the commander's own moves (commander_move,
+        """An option, off by default: on maps of LEASH_MIN_UNITS and more the commander's own moves (commander_move,
         commander_attack_move) end at most `fraction` of the start-to-start distance from our start; a cell
-        beyond is walked to the leash's edge on the line from our start. 2026-10-16 (architecture review P2a): on
+        beyond is walked to the leash's edge on the line from our start. Its builds beyond the leash, and its
+        overcharge, repair and assist of a target more than LEASH_REACH beyond it, are not carried out
+        (2026-11-11: on 10 km maps every win and four defeats in five ended with the commander at 0.5-1.0 of
+        the way to the enemy; against the easy AIs it won 95 % on the two maps it knew and 28 % on four new
+        ones, dying inside their bases 17-30 minutes in). 2026-10-16 (architecture review P2a): on
         20 km the policy sent its commander into the forward half 55-59 % of the time against M28's 31-34 % in
         the same states, and 69-81 % of the large-map defeats ended with it past halfway while economy and army
         were level or ahead. 0.5 keeps most of M28's own moves (p50 0.33, p75 0.58 of the distance). It is a
         rule of the game the network plays, not of the network: the choice and its probability are unchanged, so
         recorded log-probabilities stay exact."""
         d = math.hypot(enemy_start[0] - start[0], enemy_start[1] - start[1])
-        if fraction and fraction > 0 and max(self.width, self.height) > LEASH_MIN_UNITS and d > 0:
+        if fraction and fraction > 0 and max(self.width, self.height) >= LEASH_MIN_UNITS and d > 0:
             self.leash = (float(start[0]), float(start[1]), float(fraction) * d)
         else:
             self.leash = None
@@ -312,6 +355,24 @@ class ToolKit:
         if d <= r:
             return list(pos)
         return [sx + (pos[0] - sx) * r / d, sz + (pos[1] - sz) * r / d]
+
+    def outside_leash(self, pos, margin: float = 0.0) -> bool:
+        """Whether `pos` is more than `margin` beyond the commander's leash (never when it is off)."""
+        if self.leash is None:
+            return False
+        sx, sz, r = self.leash
+        return math.hypot(pos[0] - sx, pos[1] - sz) > r + margin
+
+    def leash_subject(self, subject: list, target, units: dict, seen: dict | None) -> list:
+        """`subject` without a commander whose `target` (a unit id: ours from `units`, another's from `seen`)
+        is beyond the leash; unchanged when the leash is off or the target's place is not known."""
+        if self.leash is None:
+            return subject
+        t = units.get(str(target)) or {}
+        pos = (t["x"], t["z"]) if "x" in t and "z" in t else (seen or {}).get(str(target))
+        if pos is None or not self.outside_leash(pos, LEASH_REACH):
+            return subject
+        return [u for u in subject if not self.is_commander(units.get(u))]
 
     # ------------------------------------------------------------------ geometry
     def cell(self, x: float, z: float) -> tuple[int, int]:
@@ -423,17 +484,23 @@ class ToolKit:
         return bool(unit) and "COMMAND" in cats(self.bps.get(unit.get("bp"), {}))
 
     # ------------------------------------------------------------------ commands -> actions
-    def plan(self, commands: list[dict], units: dict[str, dict], taken: set) -> tuple[list, list, list]:
+    def plan(self, commands: list[dict], units: dict[str, dict], taken: set,
+             seen: dict | None = None, view: dict | None = None) -> tuple[list, list, list]:
         """Bridge actions for `commands`. Builds away from deposits need a legal spot first: they come back
         as `queries` (find_build_site) plus `pending` entries for `complete()`.
 
         `units` maps id -> own unit (from the observation); `taken` holds rounded (x, z) of deposits that are
-        occupied or already claimed."""
+        occupied or already claimed; `seen` maps the other units' ids -> (x, z), for the commander leash."""
         actions, queries, pending = [], [], []
         for c in commands:
             verb, subject = c["verb"], [str(u) for u in c.get("subject") or []]
             if verb == "end" or not subject:
                 continue
+            if self.leash is not None and verb in LEASH_TARGET_VERBS:
+                # before the clear below: an order that is not carried out must not end the one it would replace
+                subject = self.leash_subject(subject, c.get("target"), units, seen)
+                if not subject:
+                    continue
             if verb in REPLACE_VERBS or verb == "stop":
                 # A unit at a build finishes it: replacing orders and STOP skip it. M28 queued most of its moves
                 # behind builds (no clear) and reassigned builders whose work others finished; replayed, they
@@ -456,6 +523,7 @@ class ToolKit:
                 if c.get("place") not in (None, "cell", "next"):
                     continue
                 clear = one.get("order") not in BUILDING_ORDERS
+                acu = self.leash is not None and self.is_commander(one)     # it builds inside its leash only
                 if not clear and (one.get("queue") or 0) >= BUILD_QUEUE_CAP:
                     continue            # a builder at work takes a few more builds, not one every decision
                 cell, spot_arg = c.get("cell"), c.get("spot")
@@ -466,7 +534,7 @@ class ToolKit:
                 pc = placement_class(self.bps[bp])
                 if pc >= 2:
                     spot = self.deposit_in(c["cell"], "mass" if pc == 2 else "hydro", taken) if c.get("cell") else None
-                    if spot:
+                    if spot and not (acu and self.outside_leash(spot)):
                         taken.add((round(spot[0]), round(spot[1])))
                         if clear:
                             # This successful immediate build replaces older delayed work. A failed
@@ -481,6 +549,8 @@ class ToolKit:
                     # against the anchor; when nothing against it is free, the nearest legal spot around it
                     anchor = units.get(str(c["anchor"])) or {}
                     pos = [anchor.get("x", 0.0), anchor.get("z", 0.0)]
+                    if acu and self.outside_leash(pos):
+                        continue
                     queries.append({"type": "find_build_site", "bp": bp, "pos": pos, "radius": 0,
                                     "adjacent_to": [str(c["anchor"])], "adjacent_only": True})
                     queries.append({"type": "find_build_site", "bp": bp, "pos": pos,
@@ -495,6 +565,8 @@ class ToolKit:
                 elif c.get("cell") is not None:
                     cx, cz = self.where(c["cell"], c.get("sub"), c.get("spot") or (SPOTS // 2, SPOTS // 2))
                 else:
+                    continue
+                if acu and self.outside_leash((cx, cz)):
                     continue
                 # a building with an adjacency bonus placed by spot snaps against a structure it benefits from
                 # when one is right there (the spot grid is coarse: power generators "beside" a factory landed a
@@ -532,8 +604,10 @@ class ToolKit:
                                 "radius": max(12.0, self.reach_of(c)), "limit": 4 * RECLAIM_TARGETS})
                 pending.append((tuple(subject), (RECLAIM, centre), 1, False, True))
             elif verb in ("commander_move", "commander_attack_move"):
-                actions.append({"type": verb.replace("commander_", ""), "units": subject[:1],
-                                "pos": self.leashed(self.where(c["cell"], c.get("sub")))})
+                pos = self.leashed(self.where(c["cell"], c.get("sub")))
+                if self.danger is not None:
+                    pos = self.danger_walked(units.get(subject[0]), pos, view)
+                actions.append({"type": verb.replace("commander_", ""), "units": subject[:1], "pos": pos})
             elif verb == "unload":
                 actions.append({"type": "transport_unload", "units": subject[:1],
                                 "pos": list(self.where(c["cell"], c.get("sub")))})
@@ -817,3 +891,73 @@ def merge_commands(commands: list[dict]) -> list[dict]:
 
 assert SINGLE_SUBJECT | SET_SUBJECT == set(VERBS) - {"end"}
 assert set(VERB_ORDER) == set(VERBS) - {"end"}
+
+# ---------------------------------------------------------------------- the commander danger check
+# How likely our commander dies within the next minute if it stands at a point, from what our side sees there
+# (2026-11-15) -- an option, off by default, on maps of 10 km and more (ToolKit.set_commander_danger walks commander
+# moves AWAY from home no further than the last point the check calls safe; moves towards home are never changed).
+# A small MLP fitted on our recordings (ai/server/rl3/danger: extract.py, fit.py, replay.py) over danger_features():
+# the commander's health, the minute, the map size, how far the point is from our start, and the enemy and own units
+# within 30, 60 and 100 of it. danger_v1 uses health and surroundings only (no minute or map size): on 3000 games on
+# 10 km maps it ranked the minute before a commander's death above the others with an AUC of 0.93.
+
+DANGER_RADII = (30.0, 60.0, 100.0)
+DANGER_NAMES = (["hp", "minute", "km", "frac", "home_dist"] + [f"e_mob_{r:g}" for r in DANGER_RADII] + [f"e_hp_{r:g}" for r in DANGER_RADII]
+         + ["e_def_60", "e_struct_60"] + [f"o_mob_{r:g}" for r in DANGER_RADII] + [f"o_hp_{r:g}" for r in DANGER_RADII]
+         + ["o_def_60", "e_nearest"])
+
+
+def danger_features(me, enemies, acu: dict, units: list, start, enemy_start, minute: float, km: float, at=None) -> list:
+    """The check's inputs for our commander `acu` standing at `at` (its own position when None). `units`: the
+    observation's units (our side's view, never privileged); `enemies`: the enemy army indices."""
+    x, z = (acu["x"], acu["z"]) if at is None else (float(at[0]), float(at[1]))
+    d = lambda u: math.hypot(u["x"] - x, u["z"] - z)
+    em = [(d(u), u) for u in units if u.get("army") in enemies and not u.get("ghost") and u.get("bp", "  b")[2] != "b"
+          and "x" in u]
+    es = [(d(u), u) for u in units if u.get("army") in enemies and u.get("bp", "  x")[2] == "b" and "x" in u]
+    om = [(d(u), u) for u in units if u.get("army") == me and u is not acu and u.get("bp", "  b")[2] in "las"
+          and "x" in u]
+    osd = [(d(u), u) for u in units if u.get("army") == me and u.get("bp", "  x")[2] == "b"
+           and u.get("bp", "    ")[3] == "2" and "x" in u]
+    span = math.hypot(enemy_start[0] - start[0], enemy_start[1] - start[1]) or 1.0
+    home = math.hypot(x - start[0], z - start[1])
+    f = [acu.get("hp", 0) / max(1.0, acu.get("maxhp", 1)), minute, km, home / span, home / 100.0]
+    f += [sum(1 for r_, _ in em if r_ < r) for r in DANGER_RADII]
+    f += [sum(u.get("maxhp", 0) for r_, u in em if r_ < r) / 1000.0 for r in DANGER_RADII]
+    f += [sum(1 for r_, u in es if r_ < 60 and u.get("bp", "    ")[3] == "2"), sum(1 for r_, _ in es if r_ < 60)]
+    f += [sum(1 for r_, _ in om if r_ < r) for r in DANGER_RADII]
+    f += [sum(u.get("maxhp", 0) for r_, u in om if r_ < r) / 1000.0 for r in DANGER_RADII]
+    f += [sum(1 for r_, _ in osd if r_ < 60), min([r_ for r_, _ in em] or [400.0]) / 100.0]
+    return f
+
+
+class DangerModel:
+    """The fitted check: an .npz with mu, sd (feature scaling after log1p), W0, b0, W1, b1, ... (an MLP, ReLU between
+    layers, a logit out), names (the features it uses, a subset of DANGER_NAMES, in its order) and threshold."""
+
+    def __init__(self, path: str, threshold: float | None = None):
+        import numpy as np
+        d = np.load(path, allow_pickle=False)
+        names = [str(n) for n in d["names"]]
+        if not names or any(n not in DANGER_NAMES for n in names):
+            raise ValueError(f"{path}: features {names} are not among this code's {DANGER_NAMES}")
+        self.columns = [DANGER_NAMES.index(n) for n in names]          # the model may use a subset (e.g. no minute)
+        self.mu, self.sd = d["mu"].astype(np.float64), d["sd"].astype(np.float64)
+        self.layers = []
+        i = 0
+        while f"W{i}" in d:
+            self.layers.append((d[f"W{i}"].astype(np.float64), d[f"b{i}"].astype(np.float64)))
+            i += 1
+        if not self.layers:
+            raise ValueError(f"{path}: no layers")
+        self.threshold = float(d["threshold"]) if threshold is None else float(threshold)
+
+    def probability(self, rows):
+        import numpy as np
+        x = np.asarray(rows, np.float64)[..., self.columns]
+        x = (np.log1p(np.maximum(x, 0.0)) - self.mu) / self.sd
+        for k, (w, b) in enumerate(self.layers):
+            x = x @ w.T + b
+            if k < len(self.layers) - 1:
+                x = np.maximum(x, 0.0)
+        return 1.0 / (1.0 + np.exp(-x[..., 0]))

@@ -39,6 +39,40 @@
 #   The loop writes the player's ai_maps for M28 now; the easy AIs' entries there stay as set by hand. The four
 #   new maps count in the gate again (acting_equivalence.json: new_maps instead of gate_exclude_maps): the
 #   control lane plays them with the champion. --gate-since 20261111T1700Z: one schedule from there on.
+# 2026-11-11 night, from rl_011: --capacity-scale 0.15 (was 0.05, --capacity-clip 3 keeps the clip at 20 mass/s).
+#   An extractor was paid like 100 seconds of its own output: in the first 10 minutes of a 10 km game the
+#   reward paid +0.58 for all the capacity built and +1.56 for reclaim (3,100 mass, while the extractors gave
+#   ~12,000), and the engineers' orders were 49 % reclaim, 34 % move and 7 % build; extractors at minute 10
+#   stood at 10-12 from rl_001 to rl_010 (M28 x0.75: 21). Mass valued like reclaimed mass over the horizon of
+#   gamma 0.997 at 2 s a decision would be 0.33 per mass/s; 0.15 pays capacity about what reclaim gets.
+#   It is a potential (given back at the end), so the best play is unchanged; the critic refits every iteration.
+# 2026-11-12: rl_011, the first network on that reward, read gnorm 1.67 / 1.48 and was not played (limit 1.3).
+#   The value loss was 2.4 times the usual one (0.032 against 0.013: the returns are still scaled by the old
+#   reward's 8.83), the policy's own step was ordinary (KL 0.0024 against 0.0018, clip 2.0 % against 1.6 %).
+#   --unstable-gnorm 2.0 while the critic settles; --unstable-clip 0.04 stays as the policy's guard. rl_011 is
+#   played after all (its journal row: checkpoint, not unstable). 22 learner workers again: with 29 the service
+#   sat at its 80 GB cap and an epoch took 80 minutes, not 57.
+# 2026-11-13: --acu-coef 4 --acu-min-km 10 (from rl_015; rl_014 is the first network on the 22 new maps).
+#   On 10 km against M28 x0.55, 8 of 10 losses had more army than the enemy when the commander died, 7 of them
+#   in the middle or at the enemy with few own units near; the hard leash (11-12) cost wins. The exposure is a
+#   potential a won game gives back and a lost one keeps: about 2 more for a loss with the commander halfway.
+# 2026-11-13: --reference-lag 3 beside --anchor-champion (from rl_017): the KL anchor is the network three back once
+#   the lineage is that far past the champion. Anchored at rl_005, rl_006..rl_015 sat at ref_kl ~0.008 from it
+#   (each update ~0.002, pulled back): ten networks within noise of the champion and no way to reach +3 points.
+# 2026-11-14: --acu-coef 10 (was 4; from rl_019) and --unstable-gnorm 2.5 (a reward change). With 4, rl_015..rl_017
+#   showed no change: losses on 10 km with the commander halfway out while ahead 20, 19, 27 of 40 (rl_005 11 of 25).
+#   At 10 dying at the enemy base (exposure ~0.7) costs about 7 against the terminal 10.
+# 2026-11-15: --league rl_000,rl_005,rl_018 --league-weight 1.5 (was rl_000 at 4; from rl_023): self-play against
+#   the two champions as well, about the same share of games. rl_000 alone was beaten only 52-61 % and never moves.
+# 2026-11-15: --no-commander-labels-km 10 --acu-grace 0.5 --acu-span 3 (from rl_023). On 10 km maps M28's labels send
+#   our commander past halfway in 55 % of its orders after minute 10 (ours 75 %): imitation kept teaching the push
+#   that the exposure reward (4, then 10) never outweighed. No commander lesson there now, and the exposure starts
+#   after half a minute's walk and is full at 3.5 (halfway ~0.5, the enemy base 1.0; was ~0.25 / 0.75).
+#   --min-new-games 500 (was 700): a round of three lanes is ~510 games, and with two lanes on a test network
+#   the loop would wait a whole further round (3 hours) for its 700.
+#   06:39: a global OOM (60 games ~80 GB, 12 encoder processes ~13 GB, 94 GB in all) took the loop; its restart
+#   began the 3-hour candidate wait again (now kept in hold_since.json). Player config: 9 games a lane (54; 52
+#   and 60 games gave the same throughput on 11-11), --encode-workers 6.
 ulimit -n 200000
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_WAIT_POLICY=PASSIVE
 export MALLOC_MMAP_THRESHOLD_=262144 MALLOC_TRIM_THRESHOLD_=4194304 MALLOC_ARENA_MAX=2
@@ -46,14 +80,14 @@ R=$HOME/fa/rl3
 cd $HOME/faf-neural-ai/ai/python
 exec $HOME/venv/bin/python -u -m fa_train.rl_loop --run $R --init $R/checkpoints/rl_000.pt --reference $R/checkpoints/rl_000.pt \
   --no-remote --local-home $HOME/fa/player --champion rl_000 --tag rl3-smooth \
-  --games-per-iteration 720 --min-new-games 700 --recent-networks 2 --train-since 20261107T1930Z --gate-since 20261111T1700Z \
+  --games-per-iteration 720 --min-new-games 500 --recent-networks 2 --train-since 20261107T1930Z --gate-since 20261111T1700Z \
   --m28-curriculum --m28-start 0.75 --m28-step 0.025 --m28-min-games 600 --m28-band 0.4,0.6 --m28-weight 4 --stretch-weight 2 --full-m28-weight 0 \
   --m28-maps SCMP_012,SCMP_013,SCMP_016,X1MP_001,X1MP_002 --m28-wide-start 0.55 --m28-wide-step 0.05 --m28-wide-min-games 400 --m28-wide-weight 4 \
   --m28-wide-maps SCMP_019,SCMP_023,SCMP_019,SCMP_023,SCMP_017,X1MP_005,X1MP_006,X1MP_017 \
-  --league rl_000 --league-weight 4 --sil-archive 60 --anchor-champion --adaptive-distill 0 --distill 0.05 \
+  --league rl_000,rl_005,rl_018 --league-weight 1.5 --sil-archive 60 --anchor-champion --reference-lag 3 --adaptive-distill 0 --distill 0.05 \
   --gate-games 400 --gate-promote-games 700 --gate-promote-z 2.5 --gate-promote-points 3 --min-candidate-games 700 \
-  --unstable-gnorm 1.3 --unstable-clip 0.04 --control-lanes 5 --learn-alone --learn-processes-alone 29 --drain-minutes 45 \
+  --unstable-gnorm 2.5 --unstable-clip 0.04 --control-lanes 5 --learn-alone --learn-processes-alone 22 --encode-workers 6 --drain-minutes 45 \
   --archive-dir $R/archive --archive-raw-hours 48 --archive-cache-hours 24 --keep-cache-rounds 24 \
-  --storage-budget-gb 250 --min-free-gb 60 \
-  --learn-args "--opponent-critic --timeout-scale 10 --timeout-cost 2 --mapped $R/mapped --distill-large 4 --epochs 2 --lr 1e-5 --ref-coef 0.3 --streams 32 --chunks-per-step 16 --micro 1 --local-credit 0.5 --econ-coef 1.0 --aux-econ 0.02 --econ-source capacity --reclaim-coef 0.5 --intel-coef 1.0 --map-coef 2.0 --waste-coef 1.0 --stall-coef 0.25 --capacity-clip 1 --mc-warmup --value-warmup 3 --value-lr 1e-4 --value-clip 0 --target-kl 0.01 --value-warmup-every 1 --device cpu --processes 12 --cpu-threads 1 --cpu-bf16 --probe-games 0" \
+  --storage-budget-gb 230 --min-free-gb 40 \
+  --learn-args "--opponent-critic --timeout-scale 10 --timeout-cost 2 --mapped $R/mapped --distill-large 4 --epochs 2 --lr 1e-5 --ref-coef 0.3 --streams 32 --chunks-per-step 16 --micro 1 --local-credit 0.5 --econ-coef 1.0 --aux-econ 0.02 --econ-source capacity --reclaim-coef 0.5 --intel-coef 1.0 --map-coef 2.0 --waste-coef 1.0 --stall-coef 0.25 --capacity-scale 0.15 --capacity-clip 3 --acu-coef 10 --acu-min-km 10 --acu-grace 0.5 --acu-span 3 --no-commander-labels-km 10 --mc-warmup --value-warmup 3 --value-lr 1e-4 --value-clip 0 --target-kl 0.01 --value-warmup-every 1 --device cpu --processes 12 --cpu-threads 1 --cpu-bf16 --probe-games 0" \
   "$@"

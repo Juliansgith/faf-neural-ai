@@ -822,6 +822,24 @@ def m28_level_rate(rounds: Path, allowed: set, level: float, maps=None) -> tuple
 STRETCH = 0.15       # the stretch slot: M28 this much above the curriculum level
 
 
+def kl_anchor(chain: list, champion: str, champion_path: Path | None, lag: int, anchor_champion: bool,
+              reference: Path) -> Path:
+    """The KL reference of the next iteration. `chain`: the lineage's networks, oldest first.
+
+    --anchor-champion alone: the champion. With --reference-lag as well (2026-11-13): the network `lag` iterations
+    back, once the lineage is that far past the champion, else the champion -- never older than the champion (the
+    F15 case after a fallback). The champion alone held rl_006..rl_015 within ref_kl 0.008 of rl_005 (each iteration
+    moved ~0.002 and the anchor pulled it back): ten networks within noise of the champion at the gate, and the
+    gate's +3 points could not be reached from inside that ball. --reference-lag alone: the lagged network."""
+    lagged = chain[-1 - lag] if lag > 0 and len(chain) > lag else None
+    if anchor_champion and champion_path is not None:
+        stems = [p.stem for p in chain]
+        if lagged is not None and champion in stems and stems.index(lagged.stem) > stems.index(champion):
+            return lagged
+        return champion_path
+    return lagged if lagged is not None else reference
+
+
 def opponent_mix(level: float, standard: str, weight: float, league: str = "", league_weight: float = 1.0,
                  full_weight: float = 1.0, stretch_weight: float = 1.0,
                  target_m28: float | None = None, target_weight: float = 0.0, stretch_offset: float = STRETCH,
@@ -1071,6 +1089,9 @@ def local_push(home: Path, checkpoint: Path, name: str = "current.pt") -> None:
 def local_config(home: Path, updates: dict) -> None:
     path = home / "config.json"
     cfg = read_json(path, {}) or {}
+    for key in ("lane_networks", "lane_env"):          # per-lane entries of other lanes stay (2026-11-16: an A/B's
+        if isinstance(updates.get(key), dict) and isinstance(cfg.get(key), dict):   # lanes lost theirs on a restart)
+            updates = {**updates, key: {**cfg[key], **updates[key]}}
     cfg.update(updates)
     home.mkdir(parents=True, exist_ok=True)
     tmp = home / "config.json.new"
@@ -1298,6 +1319,8 @@ def parse_args(argv=None):
     ap.add_argument("--unstable-clip", type=float, default=0.0,
                     help="as --unstable-gnorm, for the last epoch's PPO clip fraction (0: off; review: above 0.03, 9 "
                          "of 11 ended >= 5 points worse)")
+    ap.add_argument("--encode-workers", type=int, default=12,
+                    help="processes that encode a new round's recordings, ~1.1 GB each, while the games play (2026-11-12: 12 of them beside 60 games left 5 GB of 94 free and the OOM killer took the loop)")
     ap.add_argument("--unstable-max", type=int, default=2,
                     help="this many unstable networks in a row from the same parent: back to the champion")
     ap.add_argument("--control-lanes", default="",
@@ -1530,7 +1553,13 @@ def _main(a, run_dir: Path):
         return ok
 
     control_now = [None]               # the local lane's network file while --control-games decides it
-    hold_since: dict = {}              # candidate -> when its --min-candidate-games wait began
+    # candidate -> when its --min-candidate-games wait began. Kept in the run folder: a restart of the loop (a
+    # deploy, the OOM killer on 2026-11-12) began the wait again, up to --max-candidate-wait-hours lost each time
+    hold_file = run_dir / "hold_since.json"
+    saved_hold = read_json(hold_file, {}) or {}
+    hold_since: dict = {}
+    if isinstance(saved_hold, dict):
+        hold_since = {str(k): float(v) for k, v in saved_hold.items() if isinstance(v, (int, float))}
     hold_expired: set = set()
     env_drift_said = [None]
 
@@ -1587,7 +1616,13 @@ def _main(a, run_dir: Path):
         # a deadline: matched games need champion games in the same environment, and after a deploy on one machine
         # a candidate can get none at all -- the loop then waited forever (code review 2)
         if pending and a.max_candidate_wait_hours:
-            since = hold_since.setdefault(current.stem, time.time())
+            if current.stem not in hold_since:
+                hold_since[current.stem] = time.time()
+                try:                                   # the newest few are enough
+                    atomic_write_json(hold_file, dict(sorted(hold_since.items(), key=lambda kv: kv[1])[-5:]))
+                except OSError as exc:
+                    say(f"hold_since.json not written ({exc})")
+            since = hold_since[current.stem]
             if time.time() - since > a.max_candidate_wait_hours * 3600:
                 if current.stem not in hold_expired:
                     say(f"{current.stem}: still {pending} gate games short after {a.max_candidate_wait_hours:g} h; "
@@ -1603,11 +1638,8 @@ def _main(a, run_dir: Path):
 
     def anchor() -> Path:
         """The KL reference of the next iteration."""
-        if a.anchor_champion and net_path(champion).exists():
-            return net_path(champion)
-        if a.reference_lag > 0 and len(chain) > a.reference_lag:
-            return chain[-1 - a.reference_lag]
-        return reference
+        return kl_anchor(chain, champion, net_path(champion) if net_path(champion).exists() else None,
+                         a.reference_lag, a.anchor_champion, reference)
 
     k = len(done)
     new_pending: list = []                             # encoded rounds not yet counted by an iteration
@@ -1757,6 +1789,14 @@ def _main(a, run_dir: Path):
 
     # a learning pause left by a loop that died (a kill, a reboot): the games must not wait for it forever
     resume_after_learning()
+    # likewise a disk-low pause: this loop starts with intake open, so it would never lift the old one itself
+    # (games stayed paused 11-17 after a restart with space back); the first disk check sets it again if still low
+    try:
+        if pause_file is not None and pause_file.exists() and pause_file.read_text().startswith(f"{OWN_STOP}: disk low"):
+            pause_file.unlink()
+            say("an earlier loop's disk-low pause lifted; the disk is checked again before new games")
+    except OSError:
+        pass
 
     def set_intake(low_disks: list) -> bool:
         """Under --min-free-gb: no pull, no local games, no encoding; announced once, lifted when space is back."""
@@ -1866,7 +1906,7 @@ def _main(a, run_dir: Path):
                     (gone if raw is None else older).append(p.name)
                     continue
                 if run(["-m", "fa_train.encode_parallel", "--raw", str(raw), "--cache", str(cache),
-                        "--workers", "12"], log) == 0:
+                        "--workers", str(a.encode_workers)], log) == 0:
                     new_pending.append(p.name)
                     encoded.add(p.name)
                     budget -= round_games(p)
@@ -2058,7 +2098,7 @@ def _main(a, run_dir: Path):
         repaired = True
         for old in stale:
             if run(["-m", "fa_train.encode_parallel", "--raw", str(round_raw_dir(old)), "--cache", str(cache),
-                    "--workers", "12"], log) != 0:
+                    "--workers", str(a.encode_workers)], log) != 0:
                 repaired = False
                 break
             if yield_file.exists() or stop_file.exists():

@@ -25,15 +25,29 @@ from .reclaim_memory import after_step as reclaim_after_step
 NO_CHOICE = {h: 0 for h in HEAD_NAMES}
 MOVING_ORDERS = frozenset({2, 35})     # a unit's current order as the bridge reports it: Move, AggressiveMove
 RECLAIM_SCAN_EVERY = 5                 # decisions between reclaim scans (the observation's reclaim tokens)
+_DANGER_MODELS: dict = {}                # FA_ENV_COMMANDER_DANGER's model, loaded once per process
+
+
+def _danger_model(spec: str):
+    """The danger check's model from "<path>[:threshold]" (cached)."""
+    if spec not in _DANGER_MODELS:
+        from .tools import DangerModel
+        path, _, thr = spec.rpartition(":") if spec.rpartition(":")[2].replace(".", "", 1).isdigit() else (spec, "", "")
+        _DANGER_MODELS[spec] = DangerModel(path, float(thr) if thr else None)
+    return _DANGER_MODELS[spec]
 
 
 class ToolsEnv(FactoredEnv):
     def __init__(self, *args, deduplicate_navigation=False, commander_leash: float = 0.0, **kwargs):
         super().__init__(*args, **kwargs)
         self.deduplicate_navigation = bool(deduplicate_navigation)
-        # an option, off (0) by default: on maps above 10 km the commander's own moves stay within this fraction
-        # of the start-to-start distance from our start (ToolKit.set_commander_leash; 0.5 proposed, 2026-10-17)
-        self.commander_leash = float(commander_leash or 0.0)
+        # an option, off (0) by default: on maps of 10 km and more the commander stays within this fraction of the
+        # start-to-start distance from our start (ToolKit.set_commander_leash; 0.5 proposed, 2026-10-17).
+        # FA_ENV_COMMANDER_LEASH sets it for a whole process (a player lane: config "lane_env")
+        self.commander_leash = float(commander_leash or os.environ.get("FA_ENV_COMMANDER_LEASH") or 0.0)
+        # an option, off by default (2026-11-15): FA_ENV_COMMANDER_DANGER = "<model .npz>[:threshold]" turns on the
+        # commander danger check on maps of 10 km and more (ToolKit.set_commander_danger)
+        self.commander_danger = os.environ.get("FA_ENV_COMMANDER_DANGER") or ""
         self.kit: ToolKit | None = None
         self.observer: ToolsObserver | None = None
         self.rallied_by_player: set = set()     # factories this game's player has given a rally point
@@ -61,6 +75,10 @@ class ToolsEnv(FactoredEnv):
         self.kit = ToolKit(self.info, self.bps)
         if getattr(self, "commander_leash", 0.0):
             self.kit.set_commander_leash(self.start, self.enemy_start, self.commander_leash)
+        if getattr(self, "commander_danger", ""):
+            enemies = [a["index"] for a in self.info["armies"] if a["relation"] == "enemy" and not a["civilian"]]
+            self.kit.set_commander_danger(_danger_model(self.commander_danger), self.start, self.enemy_start, self.me,
+                                          enemies)
         self.observer = ToolsObserver(self.info, self.bps, self.me, self.kit)
         self.rallied_by_player = set()
         self.economy_snapshots = []
@@ -102,7 +120,17 @@ class ToolsEnv(FactoredEnv):
         commands = list(commands) + self._forced_upgrades(tick)
         self.state_tick_before = tick
         self.units_before = self.own_units()
-        actions, queries, pending = self.kit.plan(commands, self.units_before, set(self.observer.taken))
+        if getattr(self.kit, "danger", None) is not None:     # the danger check: what our side sees, the minute
+            view = {"units": list(self.obs.get("units") or []), "minute": tick / 600.0}
+            seen = ({str(u["id"]): (u["x"], u["z"]) for u in self.obs.get("units") or [] if "x" in u and "z" in u}
+                    if getattr(self.kit, "leash", None) is not None else None)
+            actions, queries, pending = self.kit.plan(commands, self.units_before, set(self.observer.taken), seen,
+                                                      view)
+        elif getattr(self.kit, "leash", None) is not None:    # the commander leash: where its targets are
+            seen = {str(u["id"]): (u["x"], u["z"]) for u in self.obs.get("units") or [] if "x" in u and "z" in u}
+            actions, queries, pending = self.kit.plan(commands, self.units_before, set(self.observer.taken), seen)
+        else:
+            actions, queries, pending = self.kit.plan(commands, self.units_before, set(self.observer.taken))
         if getattr(self, "deduplicate_navigation", False):
             from .identical_navigation import identical_navigation
             before = sum(len(a.get("units", [])) for a in actions)
@@ -186,6 +214,10 @@ class ToolsEnv(FactoredEnv):
             step_info["episode"]["economy_snapshots"] = list(self.economy_snapshots)
             step_info["episode"]["recent_state_snapshots"] = list(self.recent_state_snapshots)
             step_info["episode"]["navigation_repeats_suppressed"] = getattr(self, "navigation_repeats_suppressed", 0)
+            if getattr(self.kit, "leash", None) is not None:        # the commander leash was on: its radius
+                step_info["episode"]["commander_leash"] = round(self.kit.leash[2], 1)
+            if getattr(self.kit, "danger", None) is not None:       # the danger check was on: moves it shortened
+                step_info["episode"]["commander_danger_walks"] = self.kit.danger_walks
         self.observer.note_commands(commands, tick, results)
         if self.fa.capture:
             # another AI plays our army: the orders it gave since the decision's observation are its "actions"
